@@ -4,8 +4,7 @@ import time
 import random
 import threading
 from collections import Counter
-from http.server import BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from flask import Flask, jsonify, Response
 
 try:
     from curl_cffi import requests as curl_requests
@@ -16,6 +15,8 @@ except ImportError:
 
 API_URL = "https://fwa8jwka.dly12314.com/api/front/lottery/lastlottery?gameId=276"
 
+app = Flask(__name__)
+
 STATE = {
     "history": {},
     "dande": None,
@@ -23,6 +24,7 @@ STATE = {
     "last_fetch": 0,
     "last_session": None,
     "lock": threading.Lock(),
+    "last_error": None,
 }
 
 
@@ -89,6 +91,7 @@ def goi_api():
         "Referer": "https://fwa8jwka.dly12314.com/",
         "Origin": "https://fwa8jwka.dly12314.com",
     }
+    last_err = None
     for attempt in range(3):
         try:
             if HAS_CURL_CFFI:
@@ -96,21 +99,23 @@ def goi_api():
             else:
                 r = requests.get(API_URL, headers=headers, timeout=10)
             if r.status_code == 403:
+                last_err = "403 Forbidden (Vercel IP bị chặn)"
                 if attempt < 2:
                     time.sleep(random.uniform(0.5, 1.5))
                     continue
-                return None
+                return None, last_err
             r.raise_for_status()
             data = r.json()
             if not data.get("success") or data.get("code") != 0:
-                return None
-            return parse_session(data.get("t"))
-        except Exception:
+                return None, f"API trả code={data.get('code')} success={data.get('success')}"
+            return parse_session(data.get("t")), None
+        except Exception as e:
+            last_err = str(e)
             if attempt < 2:
                 time.sleep(random.uniform(0.5, 1.5))
                 continue
-            return None
-    return None
+            return None, last_err
+    return None, last_err
 
 
 def dao_so(n):
@@ -182,8 +187,9 @@ def refresh_state():
     now = time.time()
     if now - STATE["last_fetch"] < 2 and STATE["last_session"]:
         return STATE["last_session"]
-    sess = goi_api()
+    sess, err = goi_api()
     STATE["last_fetch"] = now
+    STATE["last_error"] = err
     if not sess:
         return STATE["last_session"]
     STATE["last_session"] = sess
@@ -213,50 +219,32 @@ def refresh_state():
     return sess
 
 
-class handler(BaseHTTPRequestHandler):
-    def _send(self, code, body, ct="application/json"):
-        self.send_response(code)
-        self.send_header("Content-Type", ct)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if isinstance(body, (dict, list)):
-            body = json.dumps(body, ensure_ascii=False)
-        self.wfile.write(body.encode("utf-8"))
+@app.route("/api/state")
+def api_state():
+    with STATE["lock"]:
+        sess = refresh_state()
+    hlist = sorted(STATE["history"].values(),
+                   key=lambda x: (x.get("open_time") or 0, x["turn_num"]))
+    return jsonify({
+        "ok": True,
+        "latest": sess,
+        "next_turn": tang_turn(sess["turn_num"]) if sess else None,
+        "dan": STATE["dande"],
+        "dan_size": len(STATE["dande"]) if STATE["dande"] else 0,
+        "so_phien": len(hlist),
+        "predictions": STATE["predictions"][-20:],
+        "error": STATE["last_error"],
+        "last_results": [
+            {"turn": x["turn_num"], "gdb": x["gdb"], "de": x["de"],
+             "open_time": x["open_time"]}
+            for x in hlist[-15:]
+        ],
+    })
 
-    def do_GET(self):
-        path = urlparse(self.path).path
-        with STATE["lock"]:
-            sess = refresh_state()
 
-        if path in ("/", ""):
-            return self._send(200, HTML, "text/html; charset=utf-8")
-
-        if path == "/api/state":
-            hlist = sorted(STATE["history"].values(),
-                           key=lambda x: (x.get("open_time") or 0, x["turn_num"]))
-            return self._send(200, {
-                "ok": True,
-                "latest": sess,
-                "next_turn": tang_turn(sess["turn_num"]) if sess else None,
-                "dan": STATE["dande"],
-                "dan_size": len(STATE["dande"]) if STATE["dande"] else 0,
-                "so_phien": len(hlist),
-                "predictions": STATE["predictions"][-20:],
-                "last_results": [
-                    {"turn": x["turn_num"], "gdb": x["gdb"], "de": x["de"],
-                     "open_time": x["open_time"]}
-                    for x in hlist[-15:]
-                ],
-            })
-        return self._send(404, {"error": "Not found"})
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+@app.route("/")
+def index():
+    return Response(HTML, mimetype="text/html")
 
 
 HTML = """<!DOCTYPE html>
@@ -287,6 +275,7 @@ h1{text-align:center;font-size:24px;margin-bottom:6px;color:#ffd700}
 .btn-copy.copied{background:linear-gradient(135deg,#ffd700,#ff8c00);color:#000}
 .toast{font-size:13px;color:#4ade80;font-weight:700;opacity:0;transition:opacity .3s}
 .toast.show{opacity:1}
+.err-box{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);border-radius:10px;padding:10px;font-size:12px;color:#fca5a5;margin-top:10px;display:none}
 </style></head><body>
 <div class="container">
 <h1>💎 JOYBOY36 • DÀN ĐỀ 💎</h1>
@@ -298,7 +287,9 @@ h1{text-align:center;font-size:24px;margin-bottom:6px;color:#ffd700}
 <div class="stat"><div class="label">Giải ĐB</div><div class="value" id="stat-gdb">-</div></div>
 <div class="stat"><div class="label">Đề</div><div class="value" id="stat-de">-</div></div>
 <div class="stat"><div class="label">Tổng phiên</div><div class="value" id="stat-total">0</div></div>
-</div></div>
+</div>
+<div class="err-box" id="err-box"></div>
+</div>
 
 <div class="card"><h2>🎯 Dàn đề <span id="dan-turn-label"></span></h2>
 <div class="stat" style="margin-bottom:12px"><div class="label">Số lượng</div><div class="value" id="dan-size">0</div></div>
@@ -324,6 +315,13 @@ async function fetchState(){
 }
 function render(d){
   if(!d.ok)return;
+  if(d.error){
+    const eb=document.getElementById('err-box');
+    eb.style.display='block';
+    eb.textContent='⚠️ Lỗi API: '+d.error;
+  }else{
+    document.getElementById('err-box').style.display='none';
+  }
   if(d.latest){
     document.getElementById('stat-turn').textContent=d.latest.turn_num;
     document.getElementById('stat-gdb').textContent=d.latest.gdb;
@@ -370,3 +368,8 @@ async function copyDan(){
 fetchState();setInterval(fetchState,5000);
 </script></body></html>
 """
+
+
+def handler(event, context):
+    """Entry point chuẩn cho Vercel Python runtime"""
+    return app
