@@ -6,24 +6,18 @@ import threading
 from collections import Counter
 from urllib.parse import quote
 from flask import Flask, jsonify, Response
-
-try:
-    from curl_cffi import requests as curl_requests
-    HAS_CURL_CFFI = True
-except ImportError:
-    import requests
-    HAS_CURL_CFFI = False
-
 import requests
 
 ORIGIN_API = "https://fwa8jwka.dly12314.com/api/front/lottery/lastlottery?gameId=276"
 
-# Danh sách proxy công khai để né 403 từ IP Vercel
+# Danh sách đường dẫn proxy để né chặn IP Vercel (timeout ngắn để không bị Vercel kill)
 PROXIES = [
-    None,  # ưu tiên gọi trực tiếp trước
+    None,  # gọi trực tiếp trước
     lambda url: f"https://api.allorigins.win/raw?url={quote(url, safe='')}",
     lambda url: f"https://corsproxy.io/?{quote(url, safe='')}",
     lambda url: f"https://api.codetabs.com/v1/proxy?quest={quote(url, safe='')}",
+    lambda url: f"https://thingproxy.freeboard.io/fetch/{url}",
+    lambda url: f"https://cors.eu.org/{url}",
 ]
 
 app = Flask(__name__)
@@ -96,7 +90,6 @@ def parse_session(t):
 
 
 def fetch_direct():
-    """Gọi trực tiếp bằng curl_cffi (giả lập Chrome)."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
         "Accept": "application/json, text/plain, */*",
@@ -105,11 +98,7 @@ def fetch_direct():
         "Origin": "https://fwa8jwka.dly12314.com",
     }
     try:
-        if HAS_CURL_CFFI:
-            r = curl_requests.get(ORIGIN_API, headers=headers,
-                                  impersonate="chrome124", timeout=10)
-        else:
-            r = requests.get(ORIGIN_API, headers=headers, timeout=10)
+        r = requests.get(ORIGIN_API, headers=headers, timeout=4.5)
         if r.status_code == 403:
             return None, "403 direct"
         r.raise_for_status()
@@ -122,14 +111,11 @@ def fetch_direct():
 
 
 def fetch_via_proxy(builder):
-    """Gọi qua proxy công khai."""
     try:
         url = builder(ORIGIN_API)
-        r = requests.get(url, timeout=15,
-                         headers={"User-Agent": "Mozilla/5.0"})
+        r = requests.get(url, timeout=4.5, headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code != 200:
             return None, f"proxy {r.status_code}"
-        # Một số proxy bọc JSON trong {"contents": "..."}
         try:
             data = r.json()
         except Exception:
@@ -147,26 +133,19 @@ def fetch_via_proxy(builder):
 
 
 def goi_api():
-    """Thử trực tiếp trước, nếu 403 thì fallback qua proxy."""
     last_err = None
-
-    # 1. Thử trực tiếp
     sess, err = fetch_direct()
     if sess:
         STATE["proxy_used"] = "direct"
         return sess, None
     last_err = err
 
-    # 2. Thử lần lượt các proxy công khai
     for i, builder in enumerate(PROXIES[1:], start=1):
         sess, err = fetch_via_proxy(builder)
         if sess:
             STATE["proxy_used"] = f"proxy_{i}"
-            print(f"[API] Dùng proxy #{i} thành công")
             return sess, None
         last_err = err
-        time.sleep(random.uniform(0.3, 0.8))
-
     return None, last_err or "unknown"
 
 
@@ -366,7 +345,10 @@ h1{text-align:center;font-size:24px;margin-bottom:6px;color:#ffd700}
 <script>
 let currentDan=[],lastKey="";
 async function fetchState(){
-  try{const r=await fetch('/api/state');const d=await r.json();render(d)}catch(e){}
+  try{const r=await fetch('/api/state');const d=await r.json();render(d)}catch(e){
+    document.getElementById('err-box').style.display='block';
+    document.getElementById('err-box').textContent='⚠️ Không kết nối được server';
+  }
 }
 function render(d){
   if(!d.ok)return;
