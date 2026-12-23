@@ -4,6 +4,7 @@ import time
 import random
 import threading
 from collections import Counter
+from urllib.parse import quote
 from flask import Flask, jsonify, Response
 
 try:
@@ -13,7 +14,17 @@ except ImportError:
     import requests
     HAS_CURL_CFFI = False
 
-API_URL = "https://fwa8jwka.dly12314.com/api/front/lottery/lastlottery?gameId=276"
+import requests
+
+ORIGIN_API = "https://fwa8jwka.dly12314.com/api/front/lottery/lastlottery?gameId=276"
+
+# Danh sách proxy công khai để né 403 từ IP Vercel
+PROXIES = [
+    None,  # ưu tiên gọi trực tiếp trước
+    lambda url: f"https://api.allorigins.win/raw?url={quote(url, safe='')}",
+    lambda url: f"https://corsproxy.io/?{quote(url, safe='')}",
+    lambda url: f"https://api.codetabs.com/v1/proxy?quest={quote(url, safe='')}",
+]
 
 app = Flask(__name__)
 
@@ -25,6 +36,7 @@ STATE = {
     "last_session": None,
     "lock": threading.Lock(),
     "last_error": None,
+    "proxy_used": None,
 }
 
 
@@ -83,7 +95,8 @@ def parse_session(t):
     }
 
 
-def goi_api():
+def fetch_direct():
+    """Gọi trực tiếp bằng curl_cffi (giả lập Chrome)."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
         "Accept": "application/json, text/plain, */*",
@@ -91,31 +104,70 @@ def goi_api():
         "Referer": "https://fwa8jwka.dly12314.com/",
         "Origin": "https://fwa8jwka.dly12314.com",
     }
-    last_err = None
-    for attempt in range(3):
+    try:
+        if HAS_CURL_CFFI:
+            r = curl_requests.get(ORIGIN_API, headers=headers,
+                                  impersonate="chrome124", timeout=10)
+        else:
+            r = requests.get(ORIGIN_API, headers=headers, timeout=10)
+        if r.status_code == 403:
+            return None, "403 direct"
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("success") or data.get("code") != 0:
+            return None, f"code={data.get('code')}"
+        return parse_session(data.get("t")), None
+    except Exception as e:
+        return None, f"direct: {e}"
+
+
+def fetch_via_proxy(builder):
+    """Gọi qua proxy công khai."""
+    try:
+        url = builder(ORIGIN_API)
+        r = requests.get(url, timeout=15,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            return None, f"proxy {r.status_code}"
+        # Một số proxy bọc JSON trong {"contents": "..."}
         try:
-            if HAS_CURL_CFFI:
-                r = curl_requests.get(API_URL, headers=headers, impersonate="chrome124", timeout=10)
-            else:
-                r = requests.get(API_URL, headers=headers, timeout=10)
-            if r.status_code == 403:
-                last_err = "403 Forbidden (Vercel IP bị chặn)"
-                if attempt < 2:
-                    time.sleep(random.uniform(0.5, 1.5))
-                    continue
-                return None, last_err
-            r.raise_for_status()
             data = r.json()
-            if not data.get("success") or data.get("code") != 0:
-                return None, f"API trả code={data.get('code')} success={data.get('success')}"
-            return parse_session(data.get("t")), None
-        except Exception as e:
-            last_err = str(e)
-            if attempt < 2:
-                time.sleep(random.uniform(0.5, 1.5))
-                continue
-            return None, last_err
-    return None, last_err
+        except Exception:
+            return None, "proxy non-json"
+        if isinstance(data, dict) and "contents" in data:
+            try:
+                data = json.loads(data["contents"])
+            except Exception:
+                return None, "proxy bad contents"
+        if not isinstance(data, dict) or not data.get("success") or data.get("code") != 0:
+            return None, "proxy bad data"
+        return parse_session(data.get("t")), None
+    except Exception as e:
+        return None, f"proxy: {e}"
+
+
+def goi_api():
+    """Thử trực tiếp trước, nếu 403 thì fallback qua proxy."""
+    last_err = None
+
+    # 1. Thử trực tiếp
+    sess, err = fetch_direct()
+    if sess:
+        STATE["proxy_used"] = "direct"
+        return sess, None
+    last_err = err
+
+    # 2. Thử lần lượt các proxy công khai
+    for i, builder in enumerate(PROXIES[1:], start=1):
+        sess, err = fetch_via_proxy(builder)
+        if sess:
+            STATE["proxy_used"] = f"proxy_{i}"
+            print(f"[API] Dùng proxy #{i} thành công")
+            return sess, None
+        last_err = err
+        time.sleep(random.uniform(0.3, 0.8))
+
+    return None, last_err or "unknown"
 
 
 def dao_so(n):
@@ -234,6 +286,7 @@ def api_state():
         "so_phien": len(hlist),
         "predictions": STATE["predictions"][-20:],
         "error": STATE["last_error"],
+        "proxy_used": STATE["proxy_used"],
         "last_results": [
             {"turn": x["turn_num"], "gdb": x["gdb"], "de": x["de"],
              "open_time": x["open_time"]}
@@ -276,6 +329,7 @@ h1{text-align:center;font-size:24px;margin-bottom:6px;color:#ffd700}
 .toast{font-size:13px;color:#4ade80;font-weight:700;opacity:0;transition:opacity .3s}
 .toast.show{opacity:1}
 .err-box{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);border-radius:10px;padding:10px;font-size:12px;color:#fca5a5;margin-top:10px;display:none}
+.proxy-tag{font-size:11px;color:#60a5fa;margin-top:8px;text-align:center}
 </style></head><body>
 <div class="container">
 <h1>💎 JOYBOY36 • DÀN ĐỀ 💎</h1>
@@ -288,6 +342,7 @@ h1{text-align:center;font-size:24px;margin-bottom:6px;color:#ffd700}
 <div class="stat"><div class="label">Đề</div><div class="value" id="stat-de">-</div></div>
 <div class="stat"><div class="label">Tổng phiên</div><div class="value" id="stat-total">0</div></div>
 </div>
+<div class="proxy-tag" id="proxy-tag"></div>
 <div class="err-box" id="err-box"></div>
 </div>
 
@@ -315,12 +370,15 @@ async function fetchState(){
 }
 function render(d){
   if(!d.ok)return;
-  if(d.error){
-    const eb=document.getElementById('err-box');
+  const eb=document.getElementById('err-box');
+  const pt=document.getElementById('proxy-tag');
+  if(d.latest){
+    eb.style.display='none';
+    pt.textContent=d.proxy_used?`🔗 Nguồn: ${d.proxy_used}`:'';
+  }else if(d.error){
     eb.style.display='block';
-    eb.textContent='⚠️ Lỗi API: '+d.error;
-  }else{
-    document.getElementById('err-box').style.display='none';
+    eb.textContent='⚠️ Lỗi: '+d.error;
+    pt.textContent='';
   }
   if(d.latest){
     document.getElementById('stat-turn').textContent=d.latest.turn_num;
@@ -368,8 +426,3 @@ async function copyDan(){
 fetchState();setInterval(fetchState,5000);
 </script></body></html>
 """
-
-
-def handler(event, context):
-    """Entry point chuẩn cho Vercel Python runtime"""
-    return app
